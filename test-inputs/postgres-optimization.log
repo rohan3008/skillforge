@@ -1,0 +1,143 @@
+**Me:** My PostgreSQL queries are getting really slow as the database grows. Some queries take 5+ seconds. Here's the slowest one:
+
+```sql
+SELECT o.id, o.total, o.status, o.created_at,
+       u.name, u.email,
+       json_agg(json_build_object('product', p.name, 'qty', oi.quantity, 'price', oi.price))
+FROM orders o
+JOIN users u ON u.id = o.user_id
+JOIN order_items oi ON oi.order_id = o.id
+JOIN products p ON p.id = oi.product_id
+WHERE o.created_at > NOW() - INTERVAL '30 days'
+  AND o.status IN ('pending', 'processing')
+GROUP BY o.id, u.name, u.email
+ORDER BY o.created_at DESC
+LIMIT 50;
+```
+
+**DBA:** Let's diagnose this step by step.
+
+First, run EXPLAIN ANALYZE on the query:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
+SELECT o.id, o.total, ...
+```
+
+Check the output for sequential scans on large tables. I bet you're missing indexes.
+
+**Me:** Here's the output:
+
+```
+Sort  (cost=58234.12..58234.15 rows=50 width=312) (actual time=5234.112..5234.118 rows=50 loops=1)
+  Sort Key: o.created_at DESC
+  ->  HashAggregate  (cost=58230.01..58233.50 rows=50 width=312) (actual time=5233.985..5234.080 rows=50 loops=1)
+        ->  Hash Join  (cost=45123.45..58200.01 rows=12000 width=156) (actual time=3456.789..5200.123 rows=24500 loops=1)
+              ->  Seq Scan on orders o  (cost=0.00..12345.67 rows=5000 width=48) (actual time=0.012..2345.678 rows=5200 loops=1)
+                    Filter: (created_at > (now() - '30 days'::interval) AND status = ANY('{pending,processing}'::text[]))
+                    Rows Removed by Filter: 495000
+              ->  Hash  (cost=35000.00..35000.00 rows=500000 width=108)
+                    ->  Seq Scan on order_items oi  (cost=0.00..35000.00 rows=500000 width=108) (actual time=0.010..890.123 rows=500000 loops=1)
+```
+
+**DBA:** There's the problem. You've got sequential scans on both `orders` and `order_items`. Let's fix this:
+
+```sql
+-- Index for the orders filter + sort
+CREATE INDEX CONCURRENTLY idx_orders_status_created
+ON orders (created_at DESC)
+WHERE status IN ('pending', 'processing');
+
+-- Index for the join on order_items
+CREATE INDEX CONCURRENTLY idx_order_items_order_id
+ON order_items (order_id)
+INCLUDE (product_id, quantity, price);
+
+-- Make sure the users join is covered
+CREATE INDEX CONCURRENTLY idx_orders_user_id
+ON orders (user_id);
+```
+
+Use `CONCURRENTLY` so you don't lock the table in production.
+
+**Me:** Created the indexes. Query is down to 45ms now! But I have another slow query — a search:
+
+```sql
+SELECT * FROM products
+WHERE name ILIKE '%wireless%' OR description ILIKE '%wireless%'
+ORDER BY created_at DESC;
+```
+
+**DBA:** ILIKE with leading wildcards can't use B-tree indexes. You need a trigram index:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+CREATE INDEX CONCURRENTLY idx_products_name_trgm
+ON products USING gin (name gin_trgm_ops);
+
+CREATE INDEX CONCURRENTLY idx_products_desc_trgm
+ON products USING gin (description gin_trgm_ops);
+```
+
+Or if you want full-text search, use `tsvector`:
+
+```sql
+ALTER TABLE products ADD COLUMN search_vector tsvector
+GENERATED ALWAYS AS (
+  setweight(to_tsvector('english', coalesce(name, '')), 'A') ||
+  setweight(to_tsvector('english', coalesce(description, '')), 'B')
+) STORED;
+
+CREATE INDEX idx_products_search ON products USING gin(search_vector);
+
+-- Then query with:
+SELECT * FROM products
+WHERE search_vector @@ plainto_tsquery('english', 'wireless')
+ORDER BY ts_rank(search_vector, plainto_tsquery('english', 'wireless')) DESC;
+```
+
+**Me:** The full-text search is much better. One more thing — my `users` table has 2M rows and `SELECT count(*)` takes 3 seconds.
+
+**DBA:** That's normal for PostgreSQL. `count(*)` does a full table scan because MVCC. Options:
+
+1. **Approximate count** (instant):
+```sql
+SELECT reltuples::bigint AS estimate
+FROM pg_class WHERE relname = 'users';
+```
+
+2. **Materialized count** (if you need exact):
+```sql
+CREATE TABLE table_counts (
+  table_name TEXT PRIMARY KEY,
+  row_count BIGINT,
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Update periodically via cron or trigger
+CREATE OR REPLACE FUNCTION update_user_count() RETURNS trigger AS $$
+BEGIN
+  UPDATE table_counts SET row_count = row_count + 1, updated_at = NOW()
+  WHERE table_name = 'users';
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_user_count AFTER INSERT ON users
+FOR EACH ROW EXECUTE FUNCTION update_user_count();
+```
+
+3. **Use `EXPLAIN` trick** for filtered counts:
+```sql
+CREATE OR REPLACE FUNCTION count_estimate(query text) RETURNS integer AS $$
+DECLARE
+  plan jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (FORMAT JSON) ' || query INTO plan;
+  RETURN (plan->0->'Plan'->>'Plan Rows')::integer;
+END;
+$$ LANGUAGE plpgsql;
+```
+
+**Me:** Great, going with the approximate count for the dashboard and the trigger for the admin panel. Thanks!

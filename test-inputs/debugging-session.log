@@ -1,0 +1,92 @@
+User: My API route is returning 500 errors intermittently. Here's the error from the server logs:
+
+```
+Error: PrismaClientKnownRequestError:
+Invalid `prisma.recording.findMany()` invocation:
+Connection pool timeout: Unable to acquire a connection from the pool within 10s
+    at RequestHandler.handleRequestError (/app/node_modules/@prisma/client/runtime/library.js:123:7885)
+    at /app/node_modules/@prisma/client/runtime/library.js:131:9573
+```
+
+Claude: This is a classic connection pool exhaustion issue with Prisma. It happens when you're opening more database connections than the pool allows, usually because connections aren't being released properly. Here's what's likely happening and how to fix it:
+
+**Root Cause:** In serverless/edge environments (or even in dev with hot reloading), each hot reload creates a new PrismaClient instance with its own connection pool, eventually exhausting all available connections.
+
+**Fix 1 — Singleton pattern (you're probably missing this):**
+
+```javascript
+// lib/db.js
+const globalForPrisma = globalThis;
+
+export const prisma = globalForPrisma.prisma ?? new PrismaClient({
+  log: process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
+});
+
+if (process.env.NODE_ENV !== 'production') {
+  globalForPrisma.prisma = prisma;
+}
+```
+
+**Fix 2 — Set connection pool size explicitly:**
+
+Add `?connection_limit=5` to your DATABASE_URL:
+
+```
+DATABASE_URL="postgresql://user:pass@host:5432/db?connection_limit=5&pool_timeout=10"
+```
+
+User: I already have the singleton pattern. The issue happens under load — when multiple API routes run concurrently.
+
+Claude: Then the issue is likely that your connection pool is too small for the concurrency. A few things to try:
+
+**1. Increase pool size based on your setup:**
+
+For serverless (Vercel): Use Prisma Accelerate or PgBouncer
+For long-running servers: Increase `connection_limit` to match expected concurrency
+
+**2. Use PgBouncer as a connection pooler:**
+
+```yaml
+# docker-compose.yml
+pgbouncer:
+  image: edoburu/pgbouncer:1.22.0
+  environment:
+    DATABASE_URL: postgresql://user:pass@db:5432/mydb
+    POOL_MODE: transaction
+    MAX_CLIENT_CONN: 100
+    DEFAULT_POOL_SIZE: 20
+  ports:
+    - "6432:5432"
+```
+
+Then point your app at PgBouncer instead of Postgres directly:
+
+```
+DATABASE_URL="postgresql://user:pass@pgbouncer:6432/mydb?pgbouncer=true"
+```
+
+The `?pgbouncer=true` flag tells Prisma to disable prepared statements, which don't work with PgBouncer in transaction mode.
+
+**3. Add query timeout to prevent long-running queries from holding connections:**
+
+```javascript
+const prisma = new PrismaClient({
+  datasourceUrl: process.env.DATABASE_URL,
+  log: ['error'],
+}).$extends({
+  query: {
+    async $allOperations({ operation, args, query }) {
+      const timeout = setTimeout(() => {
+        console.warn(`Slow query: ${operation} took >5s`);
+      }, 5000);
+      try {
+        return await query(args);
+      } finally {
+        clearTimeout(timeout);
+      }
+    },
+  },
+});
+```
+
+User: PgBouncer fixed it. Connection errors are gone under load now. Thanks!
