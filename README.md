@@ -1,5 +1,25 @@
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
+## Collabizil — Adaptation Studio
+
+Collabizil adapts complex business communication across languages and cultures.
+It goes beyond literal translation: it preserves the exact meaning of facts,
+numbers, and commitments while re-tuning **tone, nuance, local idiom/slang, and
+instructional framing** for the specific audience you're writing to (executives,
+engineers, customers, frontline staff, and more).
+
+- **UI:** `/studio` — pick source/target language, market/culture, audience,
+  goal, tone, formality, and idiom level, then adapt any message.
+- **API:** `POST /api/translate` — stateless JSON endpoint returning the adapted
+  text, a back-translation meaning-check, tone analysis, nuance decisions, the
+  local idiom used, delivery tips, and alternative phrasings.
+- **Engine:** `src/lib/collabizil.js` (Gemini-powered, with a `MOCK_AI=true` mode
+  for running without an API key). Shared option catalogs live in
+  `src/lib/collabizil-options.js`.
+
+Set `GEMINI_API_KEY` for real adaptations, or `MOCK_AI=true` to try the flow
+without credits.
+
 ## Getting Started
 
 First, run the development server:
